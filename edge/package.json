@@ -1,0 +1,19 @@
+{
+  "name": "claypot-iot-edge",
+  "version": "1.0.0",
+  "description": "Node.js edge simulator publishing sensor telemetry over MQTT",
+  "main": "publisher.js",
+  "scripts": {
+    "start": "node publisher.js"
+  },
+  "keywords": [
+    "iot",
+    "mqtt",
+    "sensor",
+    "demo"
+  ],
+  "license": "MIT",
+  "dependencies": {
+    "mqtt": "^5.0.0"
+  }
+}

@@ -1,0 +1,299 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>IoT Sensor Dashboard</title>
+
+  <!-- Load MQTT.js library from CDN (lets the browser connect via WebSockets) -->
+  <script src="https://unpkg.com/mqtt@5/dist/mqtt.min.js"></script>
+
+  <style>
+    body {
+      margin: 0;
+      padding: 24px;
+      font-family: Arial, Helvetica, sans-serif;
+      background-color: #f4f6f9;
+      color: #222222;
+    }
+
+    .container {
+      max-width: 720px;
+      margin: 40px auto;
+    }
+
+    h1 {
+      margin: 0 0 8px 0;
+      font-size: 26px;
+    }
+
+    .subtitle {
+      margin: 0 0 20px 0;
+      color: #555555;
+      font-size: 14px;
+    }
+
+    /* Connection status and timestamp bar */
+    .status-bar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      background-color: #ffffff;
+      border: 1px solid #dddddd;
+      border-radius: 10px;
+      padding: 14px 18px;
+      margin-bottom: 20px;
+    }
+
+    .status-badge {
+      display: inline-block;
+      padding: 5px 12px;
+      border-radius: 20px;
+      font-size: 14px;
+      font-weight: bold;
+      transition: background-color 0.3s ease, color 0.3s ease;
+    }
+
+    .status-connected {
+      background-color: #e6f4ea;
+      color: #1e7e34;
+    }
+
+    .status-disconnected {
+      background-color: #fdecea;
+      color: #c62828;
+    }
+
+    .last-updated {
+      font-size: 14px;
+      color: #555555;
+    }
+
+    .error-message {
+      display: none;
+      background-color: #fdecea;
+      color: #b71c1c;
+      border: 1px solid #f5c6cb;
+      border-radius: 8px;
+      padding: 12px 16px;
+      margin-bottom: 20px;
+      font-size: 14px;
+    }
+
+    /* Responsive 2-box layout */
+    .cards {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 20px;
+    }
+
+    .card {
+      flex: 1 1 260px;
+      background-color: #ffffff;
+      border: 2px solid #e0e6ed;
+      border-radius: 12px;
+      padding: 24px;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
+      transition: background-color 0.4s ease, border-color 0.4s ease, color 0.4s ease;
+    }
+
+    .card-title {
+      font-size: 15px;
+      font-weight: bold;
+      color: #666666;
+      text-transform: uppercase;
+      margin-bottom: 12px;
+    }
+
+    .card-value {
+      font-size: 48px;
+      font-weight: bold;
+      color: #1976d2;
+      transition: color 0.4s ease;
+    }
+
+    .card-unit {
+      font-size: 20px;
+      color: #555555;
+      margin-left: 4px;
+    }
+
+    .card-note {
+      margin-top: 10px;
+      font-size: 13px;
+      color: #777777;
+    }
+
+    /* Highlighted style when temperature goes above 28 °C */
+    .card.high-temp {
+      background-color: #fff0f0;
+      border-color: #e53935;
+    }
+
+    .card.high-temp .card-value {
+      color: #c62828;
+    }
+
+    .card.high-temp .card-note {
+      color: #c62828;
+      font-weight: bold;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>IoT Sensor Dashboard</h1>
+    <p class="subtitle">Live Temperature &amp; Humidity via MQTT over WebSockets</p>
+
+    <div class="status-bar">
+      <div>
+        Status:
+        <span id="status" class="status-badge status-disconnected">Disconnected</span>
+      </div>
+      <div class="last-updated">
+        Last updated: <span id="last-updated">--</span>
+      </div>
+    </div>
+
+    <div id="error-box" class="error-message"></div>
+
+    <div class="cards">
+      <div id="temp-card" class="card">
+        <div class="card-title">Temperature</div>
+        <div>
+          <span id="temp-value" class="card-value">--</span>
+          <span class="card-unit">&deg;C</span>
+        </div>
+        <div id="temp-note" class="card-note">Normal (alert above 28 &deg;C)</div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Humidity</div>
+        <div>
+          <span id="humidity-value" class="card-value">--</span>
+          <span class="card-unit">%RH</span>
+        </div>
+        <div class="card-note">Relative Humidity</div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // Settings in one place (keep topic the same as edge/publisher.js)
+    const CONFIG = {
+      brokerUrl: 'wss://broker.hivemq.com:8884/mqtt',
+      topic: 'claypot-9c42/demo/sensor',
+      highTempLimit: 28,
+      reconnectPeriodMs: 3000,
+    };
+
+    // Get references to HTML elements we will update
+    const statusEl = document.getElementById('status');
+    const lastUpdatedEl = document.getElementById('last-updated');
+    const errorBoxEl = document.getElementById('error-box');
+    const tempCardEl = document.getElementById('temp-card');
+    const tempValueEl = document.getElementById('temp-value');
+    const tempNoteEl = document.getElementById('temp-note');
+    const humidityValueEl = document.getElementById('humidity-value');
+
+    function setStatus(isConnected) {
+      if (isConnected) {
+        statusEl.textContent = 'Connected';
+        statusEl.className = 'status-badge status-connected';
+      } else {
+        statusEl.textContent = 'Disconnected';
+        statusEl.className = 'status-badge status-disconnected';
+      }
+    }
+
+    function showError(message) {
+      errorBoxEl.textContent = message;
+      errorBoxEl.style.display = 'block';
+    }
+
+    function hideError() {
+      errorBoxEl.style.display = 'none';
+    }
+
+    // Make sure mqtt.js loaded properly from the CDN
+    if (typeof mqtt === 'undefined') {
+      setStatus(false);
+      showError('Could not load mqtt.js from CDN. Please check your internet connection.');
+    } else {
+      const clientId = 'dashboard-' + Math.random().toString(16).slice(2, 10);
+
+      // Connect to the MQTT broker over secure WebSockets
+      const client = mqtt.connect(CONFIG.brokerUrl, {
+        clientId: clientId,
+        reconnectPeriod: CONFIG.reconnectPeriodMs,
+      });
+
+      // Runs when connected to the broker
+      client.on('connect', function () {
+        setStatus(true);
+        hideError();
+
+        // Subscribe to our sensor topic
+        client.subscribe(CONFIG.topic, function (err) {
+          if (err) {
+            showError('Subscribe error: ' + err.message);
+          }
+        });
+      });
+
+      // Runs every time a new message arrives (updates the page live without refreshing)
+      client.on('message', function (_topic, message) {
+        try {
+          const data = JSON.parse(message.toString());
+          const temp = Number(data.temperature);
+          const humidity = Number(data.humidity);
+
+          if (isNaN(temp) || isNaN(humidity)) {
+            showError('Invalid sensor values received.');
+            return;
+          }
+
+          hideError();
+
+          // Update numbers on screen
+          tempValueEl.textContent = temp.toFixed(1);
+          humidityValueEl.textContent = humidity.toFixed(1);
+
+          // Format and show the timestamp
+          const time = data.timestamp ? new Date(data.timestamp) : new Date();
+          lastUpdatedEl.textContent = isNaN(time.getTime())
+            ? new Date().toLocaleTimeString()
+            : time.toLocaleTimeString();
+
+          // Change card color if temperature is above 28 °C
+          if (temp > CONFIG.highTempLimit) {
+            tempCardEl.classList.add('high-temp');
+            tempNoteEl.textContent = 'High temperature (> ' + CONFIG.highTempLimit + ' °C)';
+          } else {
+            tempCardEl.classList.remove('high-temp');
+            tempNoteEl.textContent = 'Normal (alert above ' + CONFIG.highTempLimit + ' °C)';
+          }
+        } catch (err) {
+          showError('Failed to read message: ' + err.message);
+        }
+      });
+
+      // Handle disconnects and errors
+      client.on('offline', function () {
+        setStatus(false);
+      });
+
+      client.on('close', function () {
+        setStatus(false);
+      });
+
+      client.on('error', function (err) {
+        setStatus(false);
+        showError('MQTT error: ' + err.message);
+      });
+    }
+  </script>
+</body>
+</html>
