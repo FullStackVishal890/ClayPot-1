@@ -1,3 +1,4 @@
+const http = require('http');
 const mqtt = require('mqtt');
 
 // Settings in one place (make sure topic matches dashboard/index.html)
@@ -6,21 +7,22 @@ const CONFIG = {
   topic: 'claypot-9c42/demo/sensor', // change this prefix to your own name if needed
   intervalMs: 2000,                  // send data every 2 seconds
   reconnectMs: 3000,                 // wait 3 seconds before reconnecting
+  port: process.env.PORT || 3000,    // port used by Render (or 3000 locally)
 };
 
-// Create a unique client ID so the broker does not kick out another client
+// Create a unique ID so two devices do not share the same ID on the broker
 const clientId = 'edge-sensor-' + Math.random().toString(16).slice(2, 8);
 
-// Helper to get a random number between min and max with 1 decimal place
-function getRandomValue(min, max) {
-  const num = min + Math.random() * (max - min);
-  return Number(num.toFixed(1));
+// Pick a random number between min and max with 1 decimal place
+function getRandomNumber(min, max) {
+  const value = min + Math.random() * (max - min);
+  return Number(value.toFixed(1));
 }
 
-console.log('Connecting to MQTT broker:', CONFIG.brokerUrl);
+console.log('Connecting to broker:', CONFIG.brokerUrl);
 console.log('Client ID:', clientId);
 
-// Connect to the free public HiveMQ broker
+// Connect to the HiveMQ public MQTT broker
 const client = mqtt.connect(CONFIG.brokerUrl, {
   clientId: clientId,
   reconnectPeriod: CONFIG.reconnectMs,
@@ -28,33 +30,33 @@ const client = mqtt.connect(CONFIG.brokerUrl, {
 
 let timer = null;
 
-// Build and send one sensor reading
+// Create sensor values and publish them as JSON
 function sendSensorData() {
   if (!client.connected) {
     return;
   }
 
   const data = {
-    temperature: getRandomValue(20, 30), // 20.0 to 30.0 °C
-    humidity: getRandomValue(60, 80),    // 60.0 to 80.0 %RH
+    temperature: getRandomNumber(20, 30), // 20.0 to 30.0 °C
+    humidity: getRandomNumber(60, 80),    // 60.0 to 80.0 %RH
     timestamp: new Date().toISOString(),
   };
 
-  const jsonMessage = JSON.stringify(data);
+  const message = JSON.stringify(data);
 
-  // retain: true saves the last message on the broker so the dashboard sees it on page load
-  client.publish(CONFIG.topic, jsonMessage, { retain: true }, (err) => {
+  // retain: true saves the last reading on the broker so the dashboard sees it on load
+  client.publish(CONFIG.topic, message, { retain: true }, (err) => {
     if (err) {
-      console.error('Publish error:', err.message);
+      console.error('Publish failed:', err.message);
       return;
     }
-    console.log('Published:', jsonMessage);
+    console.log('Published:', message);
   });
 }
 
-// Start sending data once connected
+// Start sending data every 2 seconds after connecting
 client.on('connect', () => {
-  console.log('Connected to broker! Sending data to topic:', CONFIG.topic);
+  console.log('Connected! Publishing to:', CONFIG.topic);
 
   if (timer) {
     clearInterval(timer);
@@ -64,37 +66,47 @@ client.on('connect', () => {
   timer = setInterval(sendSensorData, CONFIG.intervalMs);
 });
 
-// Log when trying to reconnect
 client.on('reconnect', () => {
   console.log('Reconnecting to broker...');
 });
 
-// Log if internet or broker connection drops
 client.on('offline', () => {
   console.log('Connection lost. Waiting to reconnect...');
 });
 
-// Stop the timer if the connection closes
 client.on('close', () => {
-  if (timer) {
-    clearInterval(timer);
-    timer = null;
-  }
+  clearInterval(timer);
+  timer = null;
 });
 
-// Handle connection errors so the app does not crash
 client.on('error', (err) => {
   console.error('MQTT error:', err.message);
 });
 
-// Clean up cleanly when user presses Ctrl+C
-process.on('SIGINT', () => {
+// Simple HTTP server so Render knows the app is alive on an open port
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain' });
+  res.end('Edge sensor publisher is running');
+});
+
+server.on('error', (err) => {
+  console.error('HTTP server error:', err.message);
+});
+
+server.listen(CONFIG.port, () => {
+  console.log('Health check server running on port', CONFIG.port);
+});
+
+// Clean up when pressing Ctrl+C or when Render restarts the service
+function stopApp() {
   console.log('\nStopping publisher...');
-  if (timer) {
-    clearInterval(timer);
-  }
+  clearInterval(timer);
+  server.close();
   client.end(() => {
     console.log('Disconnected.');
     process.exit(0);
   });
-});
+}
+
+process.on('SIGINT', stopApp);
+process.on('SIGTERM', stopApp);
