@@ -1,4 +1,6 @@
+const fs = require('fs');
 const http = require('http');
+const path = require('path');
 const mqtt = require('mqtt');
 
 // Settings in one place (make sure topic matches dashboard/index.html)
@@ -83,18 +85,42 @@ client.on('error', (err) => {
   console.error('MQTT error:', err.message);
 });
 
-// Simple HTTP server so Render knows the app is alive on an open port
+const DASHBOARD_PATH = path.join(__dirname, '..', 'dashboard', 'index.html');
+
+// Serve the dashboard and health-check endpoint on Render's assigned port
 const server = http.createServer((req, res) => {
-  res.writeHead(200, { 'Content-Type': 'text/plain' });
-  res.end('Edge sensor publisher is running');
+  const pathname = (req.url || '/').split('?')[0];
+
+  if (pathname === '/health') {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('Edge sensor publisher is running');
+    return;
+  }
+
+  if (pathname === '/' || pathname === '/index.html') {
+    fs.readFile(DASHBOARD_PATH, 'utf8', (err, html) => {
+      if (err) {
+        console.error('Failed to load dashboard:', err.message);
+        res.writeHead(500, { 'Content-Type': 'text/plain' });
+        res.end('Dashboard file not found');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html);
+    });
+    return;
+  }
+
+  res.writeHead(404, { 'Content-Type': 'text/plain' });
+  res.end('Not Found');
 });
 
 server.on('error', (err) => {
   console.error('HTTP server error:', err.message);
 });
 
-server.listen(CONFIG.port, () => {
-  console.log('Health check server running on port', CONFIG.port);
+server.listen(CONFIG.port, '0.0.0.0', () => {
+  console.log('Server running on port', CONFIG.port);
 });
 
 // Clean up when pressing Ctrl+C or when Render restarts the service
