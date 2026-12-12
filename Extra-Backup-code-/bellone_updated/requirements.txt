@@ -1,0 +1,4 @@
+pyads
+mysql-connector-python
+paho-mqtt
+requests
