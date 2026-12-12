@@ -1,0 +1,9 @@
+mqtt topics 
+table name 
+Database
+
+in bellone codebase we need to used the centures logic but logic and config infomation need to used the bellon only and we need to that thing and and we need to take the info and configuration from bellon and the topics is MQTT topics Table name and DB 
+
+so this my today topic or task that i need to finish and i will give u all the required files and folder to do this task and i want to complete this task today only and one make thing that need to check that we don't need to anyv error or bug in the code base because it going to deploy on cloud and the database work is going to do on Monday but i need to build it localy on my laptop we have only table name and Mqtt topics only 
+
+so u want to help me to build this thing and u want to keep in mind that this thing is going on the cloud and this not my personal or collage task this is my company on board project and the issue is on DB side and sir don't disclose with me need to fixed that from looking in the codebase and i will give u all the code and all the info that the folder have but u don't want to add any issue or bug in the codebase and u want and if i forgot to add something in the prompt then add that also in the prompt then add also and complete the asgin task in correct and proper way   
