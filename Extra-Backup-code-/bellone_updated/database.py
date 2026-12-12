@@ -1,5 +1,6 @@
 import time
 from datetime import datetime
+from typing import Any
 import mysql.connector
 from mysql.connector import Error
 import gvl
@@ -7,10 +8,10 @@ import gvl
 print("database module loaded")
 
 # Cloud and local database configuration from config.json (via gvl)
-cloud_conn_params = dict(gvl.config["database"])
+cloud_conn_params: dict[str, Any] = dict(gvl.config["database"])
 cloud_conn_params.setdefault("connection_timeout", 10)
 
-local_conn_params = dict(
+local_conn_params: dict[str, Any] = dict(
     gvl.config.get(
         "local_database",
         {
@@ -34,8 +35,8 @@ cloud_diesel_table = "bellona_DieselPump_storage"
 local_diesel_table = "local_bellona_DieselPump_storage"
 
 # Reusable connection references (Centaurus connection reuse pattern)
-_cloud_connection = None
-_local_connection = None
+_cloud_connection: Any = None
+_local_connection: Any = None
 
 
 def connect_with_retry(max_retries=3, wait_time=2, **kwargs):

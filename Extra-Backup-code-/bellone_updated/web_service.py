@@ -1,4 +1,5 @@
 import json
+from typing import Any, Optional
 import requests
 import gvl
 
@@ -48,7 +49,7 @@ def get_zone_data():
     return True
 
 
-def _send_blu_alert(category_id, description):
+def _send_blu_alert(category_id: int, description: str) -> Optional[dict[str, Any]]:
     """Send service request alert to Blu App for Bellona building."""
     print("Sending alert to Blu App...")
     send_data = {

@@ -1,20 +1,22 @@
-from datetime import datetime
+import importlib
 import json
 import os
 import sys
 import time
-import pyads
+from datetime import datetime
+from typing import Any, Optional, TypedDict
 
 import database as db
 import gvl
 import mqtt_service as mqtt
 import plc
+from plc_ads import pyads
 import web_service as ws
 
 sys.path.append(os.path.join(os.path.dirname(__file__), '..', 'telegram'))
 try:
     print("will try to import telegram")
-    import telegram_send_message
+    telegram_send_message = importlib.import_module("telegram_send_message")
     print("telegram imported and connected")
 except Exception as e:
     print("Telegram Exception:")
@@ -35,12 +37,20 @@ web_send_counter = 300
 web_send_threshold = 300
 dbWritten = False
 
-check_plc_connection = None
-connection_lost_mailsend = False
-previous_tripstatus = None
+check_plc_connection: Optional[bool] = None
+connection_lost_mailsend: bool = False
+previous_tripstatus: Any = None
 
 # Error persistence state (Centaurus logic)
-error_tracking = {}
+class ErrorState(TypedDict):
+    start_time: Optional[datetime]
+    alert_sent: bool
+    was_error: bool
+    last_error_code: int
+    error_message: Optional[str]
+
+
+error_tracking: dict[str, ErrorState] = {}
 
 VALID_ERROR_CODES = {1, 2, 3, 4, 5}
 ERROR_MESSAGES = {
@@ -84,7 +94,7 @@ def _send_telegram_safe(message, image_path='pump.jpg', chat_id=BELLONE_TELEGRAM
         print(f"❌ Failed to send telegram message: {e}")
 
 
-def _read_tank_level_safe(primary_conn, fallback_net_id, var_name):
+def _read_tank_level_safe(primary_conn: Any, fallback_net_id: str, var_name: str) -> Any:
     """Read a tank percentage variable from primary PLC connection, with fallback Net ID."""
     if primary_conn is not None:
         try:
@@ -120,8 +130,6 @@ def _update_mqtt_cache(mqtt_item_data):
 
 def check_error_persistence(item, param, x, error_code=0):
     """Check if error persists for 5 seconds and send alert only once per error occurrence."""
-    global error_tracking
-
     current_time = datetime.now()
     error_key = f"{item['id']}_{param['PLCVariableName']}"
 
@@ -135,7 +143,7 @@ def check_error_persistence(item, param, x, error_code=0):
         }
 
     state = error_tracking[error_key]
-    current_is_error = (x == True)
+    current_is_error = bool(x)
     previous_was_error = state["was_error"]
 
     if current_is_error and not previous_was_error:
@@ -282,7 +290,7 @@ def _handle_tank_error_param(item, param, x, error_kind, formatted_time, formatt
     }
     tank = tank_name_map.get(param["PLCVariableName"], item["name"])
 
-    if x == True:
+    if x:
         db.insert_pump_trip_alert(f"{item['name']} communication lost", 1)
         mqtt.publish(BELLONE_ALERT_MQTT_TOPIC, "new-alert-notification")
 
@@ -326,9 +334,9 @@ def _handle_trip_status(item, param, x, formatted_time, formatted_hr_min):
         gvl.sendMqttData = True
         r_status_body = ""
 
-        if x == True:
+        if x:
             subject = "Bellona pump trip alert"
-            blu_app_response = None
+            blu_app_response: Optional[dict[str, Any]] = None
             try:
                 description = f"{item['name']} has tripped"
                 item_name_lower = item["name"].lower()
@@ -377,11 +385,11 @@ def _handle_actual_status(item, param, x, formatted_time, plc_overhead, plc_unde
         plc_var_lower = param["PLCVariableName"].lower()
         is_fire_pump = any(kw in plc_var_lower for kw in ("hydrantmain", "diesel", "booster", "sprinklermain"))
         is_all_fire_pump = any(kw in plc_var_lower for kw in ("hydrant", "diesel", "booster", "sprinkler"))
-        state_word = "switched ON" if x == True else "switched OFF"
+        state_word = "switched ON" if x else "switched OFF"
 
         if is_fire_pump:
-            flag_key = "email_sent_for_on" if x == True else "email_sent_for_off"
-            other_flag_key = "email_sent_for_off" if x == True else "email_sent_for_on"
+            flag_key = "email_sent_for_on" if x else "email_sent_for_off"
+            other_flag_key = "email_sent_for_off" if x else "email_sent_for_on"
             if not param.get(flag_key, False):
                 dynamic_content = f"{item['name']} {state_word}"
                 email_body = _build_email_html("Fire Pump Status Alert", dynamic_content)
@@ -412,8 +420,8 @@ def _handle_actual_status(item, param, x, formatted_time, plc_overhead, plc_unde
             )
             _send_telegram_safe(telegram_message)
 
-        elif x == True or is_all_fire_pump:
-            if x == True:
+        elif x or is_all_fire_pump:
+            if x:
                 telegram_message = (
                     f"{item['name']} {state_word}"
                     f"\n\n<i>* This is an automated AI message by Octopus @ {formatted_time} *</i>"
@@ -437,7 +445,7 @@ def _process_one_cycle(current_time=None):
     formatted_hr_min = current_time.strftime("%I:%M %p")
 
     for device_type in gvl.parameter_list:
-        mqtt_obj = {"device_type": device_type["device_type"], "items": []}
+        mqtt_obj: dict[str, Any] = {"device_type": device_type["device_type"], "items": []}
 
         plc_connection_tank_level_overhead = None
         plc_connection_tank_level_underground = None
@@ -452,7 +460,7 @@ def _process_one_cycle(current_time=None):
             print(f"error in tank plc connection ---- {e}")
             check_plc_connection = False
 
-        if check_plc_connection == False and connection_lost_mailsend == False:
+        if check_plc_connection is False and not connection_lost_mailsend:
             subject = "Bellona Pump plc connection lost"
             body_html = (
                 "Octopus pump automation system has encountered a PLC error."
@@ -484,8 +492,13 @@ def _process_one_cycle(current_time=None):
                         hasPumpTripStatusChanged = False
                         hasPumpActualRunStatusChanged = False
 
-                        mqtt_item_data = {"item_id": item["id"], "item_name": item["name"], "parameters": {}}
-                        item_table_data = {"id": item["id"], "name": item["name"]}
+                        mqtt_params: dict[str, Any] = {}
+                        mqtt_item_data: dict[str, Any] = {
+                            "item_id": item["id"],
+                            "item_name": item["name"],
+                            "parameters": mqtt_params,
+                        }
+                        item_table_data: dict[str, Any] = {"id": item["id"], "name": item["name"]}
 
                         for param in item["parameters"]:
                             try:
@@ -537,7 +550,7 @@ def _process_one_cycle(current_time=None):
                                     if x != param.get("lastValue") and param.get("lastValue") is not None:
                                         gvl.sendMqttData = True
                                         if "Feed" in param["PLCVariableName"]:
-                                            r_status = "switched ON" if x == True else "switched OFF"
+                                            r_status = "switched ON" if x else "switched OFF"
                                             tg_msg = (
                                                 f"{item['name']} {r_status}"
                                                 f"\n\n<i>* This is an automated AI message by Octopus @ {formatted_time} *</i>"
@@ -600,8 +613,8 @@ def _process_one_cycle(current_time=None):
                 )
                 db.transfer_diesel_data()
 
-                all_pumps = []
-                diesel_pump_data = None
+                all_pumps: list[dict[str, Any]] = []
+                diesel_pump_data: Optional[dict[str, Any]] = None
                 for pump in mqtt_obj["items"]:
                     if pump.get("item_id") == "dieselPumpFuel":
                         diesel_pump_data = pump

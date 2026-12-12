@@ -8,9 +8,11 @@ import unittest
 from datetime import datetime
 from unittest.mock import MagicMock, patch
 
-# Provide lightweight stub modules if optional runtime dependencies (pyads, mysql.connector, paho.mqtt)
-# are not installed in the local Python environment.
-if "pyads" not in sys.modules:
+# Import real runtime packages when available; fall back to stubs only if unavailable
+# (e.g., pyads raises FileNotFoundError on Windows without Beckhoff TcAdsDll.dll).
+try:
+    import pyads  # noqa: F401
+except (ImportError, OSError):
     pyads_stub = types.ModuleType("pyads")
     pyads_stub.PLCTYPE_BOOL = "BOOL"
     pyads_stub.PLCTYPE_INT = "INT"
@@ -20,7 +22,9 @@ if "pyads" not in sys.modules:
     pyads_stub.Connection = MagicMock()
     sys.modules["pyads"] = pyads_stub
 
-if "mysql" not in sys.modules:
+try:
+    import mysql.connector  # noqa: F401
+except ImportError:
     mysql_pkg = types.ModuleType("mysql")
     mysql_conn_mod = types.ModuleType("mysql.connector")
 
@@ -35,7 +39,9 @@ if "mysql" not in sys.modules:
     sys.modules["mysql"] = mysql_pkg
     sys.modules["mysql.connector"] = mysql_conn_mod
 
-if "paho" not in sys.modules:
+try:
+    import paho.mqtt.client  # noqa: F401
+except ImportError:
     paho_pkg = types.ModuleType("paho")
     paho_mqtt_pkg = types.ModuleType("paho.mqtt")
     paho_client_mod = types.ModuleType("paho.mqtt.client")
@@ -422,6 +428,24 @@ class TestBelloneUpdated(unittest.TestCase):
             plc.check_controller_availability()
         self.assertEqual(fake_conn.open.call_count, len(gvl.parameter_list[0]["controllers"]))
         self.assertEqual(fake_conn.close.call_count, len(gvl.parameter_list[0]["controllers"]))
+
+    def test_plc_ads_fallback_mock_and_error(self):
+        import plc_ads
+
+        fallback = plc_ads._FallbackPyADS()
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("BELLONE_MOCK_PLC", None)
+            with self.assertRaises(RuntimeError):
+                fallback.Connection("5.103.234.244.1.1", 851)
+
+        with patch.dict(os.environ, {"BELLONE_MOCK_PLC": "1"}):
+            conn = fallback.Connection("5.103.234.244.1.1", 851)
+            conn.open()
+            self.assertTrue(conn.read_by_name("GVL.controller_available", fallback.PLCTYPE_BOOL))
+            self.assertEqual(conn.read_by_name("GVL.fuelLevel", fallback.PLCTYPE_REAL), 50.0)
+            self.assertEqual(conn.read_by_name("GVL.tank", fallback.PLCTYPE_INT), 50)
+            self.assertFalse(conn.read_by_name("GVL.pumpRun", fallback.PLCTYPE_BOOL))
+            conn.close()
 
 
 def tearDownModule():

@@ -1,14 +1,23 @@
+import os
 import time
-import pyads
+from typing import Any
 import gvl
+from plc_ads import PYADS_AVAILABLE, PYADS_IMPORT_ERROR, pyads
 
-plc_in = ''
-plc_out = ''
+plc_in: Any = ''
+plc_out: Any = ''
 
 
 def check_controller_availability():
     """Verify all configured Bellone PLC controllers are reachable and available."""
     global plc_in, plc_out
+
+    if not PYADS_AVAILABLE and os.environ.get("BELLONE_MOCK_PLC") != "1":
+        raise RuntimeError(
+            "Beckhoff TwinCAT ADS ('TcAdsDll.dll') is not installed on this machine "
+            f"(original error: {PYADS_IMPORT_ERROR}). Install TwinCAT ADS for live PLC access, "
+            "or set BELLONE_MOCK_PLC=1 to simulate PLC reads locally on your laptop."
+        )
 
     is_controller_available = False
     while not is_controller_available:

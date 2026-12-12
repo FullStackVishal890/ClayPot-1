@@ -1,11 +1,13 @@
 import json
 import os
-import pyads
+from typing import Any, TypedDict
+from plc_ads import pyads
 
 client_id = 15
 location_id = 7
 zone_id = 11
 zone_name = ''
+controller_net_id = ''
 
 controller_port = 851  # use 801 for tc2, use 851 for tc3
 plc_val_prefix = '.'  # use . for tc2, use .GVL for tc3
@@ -45,11 +47,11 @@ with open(CONFIG_JSON_PATH, "r", encoding="utf-8") as file:
 # ============================================================
 # MQTT CONFIGURATION
 # ============================================================
-mqtt_broker_details = config["mqtt"]
+mqtt_broker_details: dict[str, Any] = config["mqtt"]
 print("✅ MQTT configuration loaded successfully")
 
 # Cached MQTT payload (Centaurus caching logic + Bellone payload structure)
-data_sendable_from_gvl = {
+data_sendable_from_gvl: dict[str, Any] = {
     "device_type": "pumps",
     "data": {
         "device_type": "pumps",
@@ -57,14 +59,56 @@ data_sendable_from_gvl = {
     }
 }
 
-email_details = {
+email_details: dict[str, str] = {
     'url': 'https://l94nyfvaf3.execute-api.ap-south-1.amazonaws.com/v1/device_update_status',
     'username': 'quantum_email_alerts_username',
     'password': 'pwd_email_alerts_user'
 }
 sendMqttData = True
 
-parameter_list = [
+
+class _ParameterConfigRequired(TypedDict):
+    PLCVariableName: str
+    PLCVariableDataType: Any
+    MQTTVariableName: str
+    dbWrite: bool
+
+
+class ParameterConfig(_ParameterConfigRequired, total=False):
+    columnName: str
+    lastValue: Any
+    email_sent_for_on: bool
+    email_sent_for_off: bool
+
+
+class _ItemConfigRequired(TypedDict):
+    id: str
+    name: str
+    parameters: list[ParameterConfig]
+
+
+class ItemConfig(_ItemConfigRequired, total=False):
+    dbWrite: bool
+
+
+class ControllerConfig(TypedDict):
+    controller_name: str
+    controller_net_id: str
+    dbWrite: bool
+    controllerObj: Any
+    items: list[ItemConfig]
+
+
+class DeviceTypeConfig(TypedDict):
+    device_type: str
+    mqtt_topic: str
+    table: str
+    frequency: int
+    counter: int
+    controllers: list[ControllerConfig]
+
+
+parameter_list: list[DeviceTypeConfig] = [
     {
         "device_type": "pumps",
         "mqtt_topic": "bellonapumps",

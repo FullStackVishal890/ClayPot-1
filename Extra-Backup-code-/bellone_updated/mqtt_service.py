@@ -1,5 +1,6 @@
 import ssl
 import time
+from typing import Any
 import paho.mqtt.client as mqtt
 import gvl
 
@@ -9,10 +10,11 @@ _tls_configured = False
 _loop_started = False
 
 
-def _create_mqtt_client():
+def _create_mqtt_client() -> Any:
     """Create paho MQTT client compatible with both paho-mqtt 1.x and 2.x."""
-    if hasattr(mqtt, "CallbackAPIVersion"):
-        return mqtt.Client(mqtt.CallbackAPIVersion.VERSION1)
+    callback_ver = getattr(mqtt, "CallbackAPIVersion", None)
+    if callback_ver is not None:
+        return mqtt.Client(callback_ver.VERSION1)
     return mqtt.Client()
 
 
@@ -58,7 +60,7 @@ def on_log(client, obj, level, string):
     print(string)
 
 
-mqttc = _create_mqtt_client()
+mqttc: Any = _create_mqtt_client()
 mqttc.on_message = on_message
 mqttc.on_connect = on_connect
 mqttc.on_disconnect = on_disconnect
