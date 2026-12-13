@@ -1,6 +1,7 @@
 import ssl
 import time
 from typing import Any
+from urllib.parse import urlparse
 import paho.mqtt.client as mqtt
 import gvl
 
@@ -8,6 +9,16 @@ ASK_TOPIC = "bellonapumps-ask"
 
 _tls_configured = False
 _loop_started = False
+
+
+def _normalize_broker_host(server_url: str) -> str:
+    """Strip accidental URI schemes (mqtt://, ssl://, etc.) or paths from broker host."""
+    raw = (server_url or "").strip()
+    if "://" in raw:
+        parsed = urlparse(raw)
+        if parsed.hostname:
+            return parsed.hostname
+    return raw.split("/")[0]
 
 
 def _create_mqtt_client() -> Any:
@@ -32,13 +43,7 @@ def on_connect(client, userdata, flags, rc):
 
 
 def on_disconnect(client, userdata, rc):
-    print(f"MQTT disconnected (rc={rc})...")
-    if rc != 0:
-        # Let paho's background loop handle automatic reconnect without spawning extra threads.
-        try:
-            client.reconnect()
-        except Exception as e:
-            print(f"MQTT reconnect attempt failed: {e}")
+    print(f"MQTT disconnected (rc={rc}); paho background loop will handle reconnection.")
 
 
 def on_message(client, obj, msg):
@@ -76,6 +81,7 @@ def connect():
     while not is_mqtt_connected:
         try:
             broker = gvl.mqtt_broker_details
+            host = _normalize_broker_host(broker["server_url"])
             user = broker.get("user")
             password = broker.get("pass")
             port = int(broker.get("port", 8883))
@@ -85,10 +91,14 @@ def connect():
 
             use_tls = broker.get("use_tls", port == 8883)
             if use_tls and not _tls_configured:
-                mqttc.tls_set(tls_version=ssl.PROTOCOL_TLSv1_2)
+                tls_ver = getattr(ssl, "PROTOCOL_TLS_CLIENT", ssl.PROTOCOL_TLSv1_2)
+                mqttc.tls_set(tls_version=tls_ver)
                 _tls_configured = True
 
-            mqttc.connect(broker["server_url"], port)
+            if hasattr(mqttc, "reconnect_delay_set"):
+                mqttc.reconnect_delay_set(min_delay=1, max_delay=60)
+
+            mqttc.connect(host, port)
             if not _loop_started:
                 mqttc.loop_start()
                 _loop_started = True
@@ -111,3 +121,18 @@ def publish(topic, message):
     except Exception as e:
         print(f"Error publishing MQTT message to {topic}: {e}")
         return None
+
+
+def disconnect():
+    """Stop the MQTT network loop and disconnect cleanly during shutdown."""
+    global _loop_started
+    try:
+        if _loop_started:
+            mqttc.loop_stop()
+            _loop_started = False
+    except Exception:
+        pass
+    try:
+        mqttc.disconnect()
+    except Exception:
+        pass

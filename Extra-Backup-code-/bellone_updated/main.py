@@ -3,6 +3,7 @@ import json
 import os
 import sys
 import time
+import traceback
 from datetime import datetime
 from typing import Any, Optional, TypedDict
 
@@ -344,7 +345,8 @@ def _handle_trip_status(item, param, x, formatted_time, formatted_hr_min):
                     blu_app_response = ws.sendBluAlertforDomestic(description)
                 elif "flush" in item_name_lower:
                     blu_app_response = ws.sendBluAlertforFlushing(description)
-                ticket_id = blu_app_response.get("data", {}).get("id", "N/A") if blu_app_response else "N/A"
+                data_obj = blu_app_response.get("data") if isinstance(blu_app_response, dict) else None
+                ticket_id = data_obj.get("id", "N/A") if isinstance(data_obj, dict) else "N/A"
             except Exception as e:
                 print("Error calling Blu App:", e)
                 ticket_id = "N/A"
@@ -637,12 +639,28 @@ def _process_one_cycle(current_time=None):
 
 def data_retrieval_repeater():
     while True:
-        _process_one_cycle()
+        try:
+            _process_one_cycle()
+        except KeyboardInterrupt:
+            raise
+        except Exception as exc:
+            print(f"❌ Unhandled error in polling cycle (continuing): {exc}")
+            traceback.print_exc()
         time.sleep(1)
 
 
 if __name__ == "__main__":
+    gvl.validate_config()
     plc.check_controller_availability()
+    db.ensure_cloud_tables()
     mqtt.connect()
-    data_retrieval_repeater()
-    input("")
+    try:
+        data_retrieval_repeater()
+    except KeyboardInterrupt:
+        print("Shutting down Bellone pump monitor...")
+    finally:
+        for cleanup in (mqtt.disconnect, db.close_connections):
+            try:
+                cleanup()
+            except BaseException:
+                pass

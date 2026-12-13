@@ -1,28 +1,54 @@
+from __future__ import annotations
+
+import os
 import time
+from contextlib import suppress
 from datetime import datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
+
+import gvl
 import mysql.connector
 from mysql.connector import Error
-import gvl
+
+if TYPE_CHECKING:
+    from mysql.connector.types import MySQLConvertibleType
 
 print("database module loaded")
 
-# Cloud and local database configuration from config.json (via gvl)
-cloud_conn_params: dict[str, Any] = dict(gvl.config["database"])
-cloud_conn_params.setdefault("connection_timeout", 10)
 
-local_conn_params: dict[str, Any] = dict(
-    gvl.config.get(
-        "local_database",
-        {
+def _sanitize_conn_params(params: dict[str, Any]) -> dict[str, Any]:
+    """Return a clean copy of MySQL connection kwargs without meta-keys like 'enabled'."""
+    cleaned = {k: v for k, v in params.items() if k != "enabled"}
+    cleaned.setdefault("connection_timeout", 10)
+    return cleaned
+
+
+def _is_local_db_enabled(params: dict[str, Any] | None = None) -> bool:
+    """Return True when local offline buffering MySQL is enabled and configured."""
+    if os.environ.get("BELLONE_DISABLE_LOCAL_DB") == "1":
+        return False
+    raw = params if params is not None else gvl.config.get("local_database", {})
+    if not isinstance(raw, dict):
+        return False
+    if raw.get("enabled") is False:
+        return False
+    return bool(raw.get("host"))
+
+
+# Cloud and local database configuration from config.json (via gvl)
+cloud_conn_params: dict[str, Any] = _sanitize_conn_params(dict(gvl.config["database"]))
+
+local_conn_params: dict[str, Any] = _sanitize_conn_params(
+    dict(
+        gvl.config.get("local_database")
+        or {
             "host": "localhost",
             "user": "root",
             "password": "root",
             "database": "local_bellona_db",
-        },
+        }
     )
 )
-local_conn_params.setdefault("connection_timeout", 10)
 
 print("✅ Database configuration loaded successfully")
 
@@ -42,7 +68,7 @@ _local_connection: Any = None
 def connect_with_retry(max_retries=3, wait_time=2, **kwargs):
     """Attempt to connect to MySQL with exponential backoff on transient/1040 errors."""
     delay = wait_time
-    last_err = None
+    last_err: Exception | None = None
     for attempt in range(max_retries):
         try:
             conn = mysql.connector.connect(**kwargs)
@@ -61,7 +87,35 @@ def connect_with_retry(max_retries=3, wait_time=2, **kwargs):
             time.sleep(delay)
             delay *= 2
 
-    raise Exception(f"❌ Could not establish database connection after {max_retries} retries: {last_err}")
+    raise ConnectionError(
+        f"❌ Could not establish database connection after {max_retries} retries: {last_err}"
+    )
+
+
+def _safe_rollback(conn: Any) -> None:
+    """Rollback safely without raising if the underlying socket already dropped."""
+    if conn is None:
+        return
+    with suppress(Exception):
+        conn.rollback()
+
+
+def _safe_close_cursor(cursor: Any) -> None:
+    """Close a database cursor safely without raising."""
+    if cursor is None:
+        return
+    with suppress(Exception):
+        cursor.close()
+
+
+def _safe_close_connection(conn: Any, label: str | None = None) -> None:
+    """Close a MySQL connection directly without a blocking network ping."""
+    if conn is None:
+        return
+    with suppress(Exception):
+        conn.close()
+        if label:
+            print(f"✅ Closed {label} connection")
 
 
 def _is_connection_alive(conn):
@@ -96,6 +150,8 @@ def get_cloud_connection():
 def get_local_connection():
     """Get or create reusable local database connection."""
     global _local_connection
+    if not _is_local_db_enabled():
+        return None
     if _is_connection_alive(_local_connection):
         return _local_connection
 
@@ -109,27 +165,77 @@ def get_local_connection():
         return None
 
 
+def ensure_cloud_tables():
+    """Ensure required Bellona cloud tables exist (idempotent; safe if user lacks DDL rights)."""
+    conn = None
+    cursor = None
+    ddl_statements = [
+        f"""
+        CREATE TABLE IF NOT EXISTS {cloud_table} (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            pump_id VARCHAR(100) NOT NULL,
+            pump_name VARCHAR(255) NOT NULL,
+            run_status BOOLEAN NOT NULL DEFAULT FALSE,
+            trip_status BOOLEAN NOT NULL DEFAULT FALSE,
+            dt DATETIME NOT NULL,
+            DP_status BOOLEAN NOT NULL DEFAULT FALSE,
+            actual_status BOOLEAN NOT NULL DEFAULT FALSE
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS {cloud_diesel_table} (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            fuelLevel DECIMAL(10, 2) NOT NULL,
+            dt DATE NOT NULL,
+            tm TIME NOT NULL,
+            dttm DATETIME NOT NULL
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS {alerts_table} (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            dt DATETIME NOT NULL,
+            type INT NOT NULL,
+            message TEXT NOT NULL,
+            ack TINYINT(1) NOT NULL DEFAULT 0
+        )
+        """,
+        f"""
+        CREATE TABLE IF NOT EXISTS {blu_ticket_table} (
+            id INT AUTO_INCREMENT PRIMARY KEY,
+            alert_id INT,
+            blu_id VARCHAR(100),
+            resolved TINYINT(1) NOT NULL DEFAULT 0
+        )
+        """,
+    ]
+    try:
+        conn = get_cloud_connection()
+        if not conn:
+            print("⚠️ Could not verify cloud tables at startup (cloud DB unreachable).")
+            return False
+        cursor = conn.cursor()
+        for ddl in ddl_statements:
+            cursor.execute(ddl)
+        conn.commit()
+        print("✅ Verified Bellona cloud database tables")
+        return True
+    except Exception as e:
+        print(f"⚠️ Skipping cloud table verification: {e}")
+        return False
+    finally:
+        _safe_close_cursor(cursor)
+
+
 def close_connections():
     """Close cached cloud and local database connections."""
     global _cloud_connection, _local_connection
 
-    if _cloud_connection is not None:
-        try:
-            if _cloud_connection.is_connected():
-                _cloud_connection.close()
-                print("✅ Closed cloud connection")
-        except Exception:
-            pass
-        _cloud_connection = None
+    cloud_conn, _cloud_connection = _cloud_connection, None
+    local_conn, _local_connection = _local_connection, None
 
-    if _local_connection is not None:
-        try:
-            if _local_connection.is_connected():
-                _local_connection.close()
-                print("✅ Closed local connection")
-        except Exception:
-            pass
-        _local_connection = None
+    _safe_close_connection(cloud_conn, "cloud")
+    _safe_close_connection(local_conn, "local")
 
 
 def _is_diesel_fuel_item(pump):
@@ -139,7 +245,9 @@ def _is_diesel_fuel_item(pump):
     return pump.get("item_id") == "dieselPumpFuel" or pump.get("id") == "dieselPumpFuel"
 
 
-def _extract_pump_row(pump, timestamp):
+def _extract_pump_row(
+    pump: dict[str, Any], timestamp: str
+) -> tuple[str, str, bool, bool, str, bool, bool]:
     """
     Normalize either item_table_data or mqtt_item_data into a 7-column tuple for
     bellona_water_pumps / local_bellona_water_pumps:
@@ -165,14 +273,36 @@ def _extract_pump_row(pump, timestamp):
         raise ValueError(f"Missing pump id or name in payload: {pump}")
 
     return (
-        pump_id,
-        pump_name,
+        str(pump_id),
+        str(pump_name),
         run_status,
         trip_status,
         timestamp,
         dp_status,
         actual_status,
     )
+
+
+def _extract_first_cell(row: Any, default: Any = 0) -> Any:
+    """Return the first column value from a tuple, list, or dict cursor row."""
+    if isinstance(row, dict):
+        return next(iter(row.values()), default)
+    if isinstance(row, (tuple, list)) and row:
+        return row[0]
+    return default
+
+
+def _rows_to_mysql_params(
+    rows: list[Any], keep_indices: list[int] | None = None
+) -> list[tuple[MySQLConvertibleType, ...]]:
+    """Normalize fetched cursor rows into MySQL executemany parameter tuples."""
+    result: list[tuple[MySQLConvertibleType, ...]] = []
+    for row in rows:
+        row_tuple = tuple(row.values()) if isinstance(row, dict) else tuple(row)
+        if keep_indices is not None:
+            row_tuple = tuple(row_tuple[i] for i in keep_indices)
+        result.append(cast("tuple[MySQLConvertibleType, ...]", row_tuple))
+    return result
 
 
 def _extract_diesel_fuel(diesel_pump_data):
@@ -237,7 +367,7 @@ def insert_pump_batch_to_cloud(pump_list, diesel_pump_data=None):
                 "VALUES (%s, %s, %s, %s, %s, %s, %s)"
             )
 
-            pump_values = []
+            pump_values: list[tuple[str, str, bool, bool, str, bool, bool]] = []
             valid_pumps = []
             for pump in water_pumps:
                 try:
@@ -255,28 +385,33 @@ def insert_pump_batch_to_cloud(pump_list, diesel_pump_data=None):
                     print(f"✅ Inserted {len(pump_values)} water pump records to cloud")
                 except Exception as batch_err:
                     print(f"❌ Error executing cloud batch insert: {batch_err}")
-                    connection.rollback()
+                    _safe_rollback(connection)
+
+                    if not _is_connection_alive(connection):
+                        global _cloud_connection
+                        _cloud_connection = None
+                        reconnected = get_cloud_connection()
+                        if reconnected:
+                            connection = reconnected
+                            _safe_close_cursor(cursor)
+                            cursor = connection.cursor()
 
                     print("⚠️ Attempting individual cloud inserts...")
                     failed_pumps = []
-                    success_count = 0
-                    for pump_obj, val in zip(valid_pumps, pump_values):
+                    for pump_obj, val in zip(valid_pumps, pump_values, strict=True):
                         try:
                             cursor.execute(sql_pump, val)
                             connection.commit()
-                            success_count += 1
                         except Exception as row_err:
                             print(f"❌ Failed to insert record {val[0]}: {row_err}")
-                            connection.rollback()
+                            _safe_rollback(connection)
                             failed_pumps.append(pump_obj)
 
-                    if success_count == 0:
-                        overall_success = False
-                    elif failed_pumps:
+                    if failed_pumps:
                         print(f"⚠️ Saving {len(failed_pumps)} failed pump records to local DB")
                         insert_pump_batch_to_local(failed_pumps, None)
-            else:
-                overall_success = False
+            elif water_pumps:
+                print("⚠️ No valid water pump records to insert to cloud")
 
         if diesel_data is not None:
             fuel_level = _extract_diesel_fuel(diesel_data)
@@ -292,29 +427,23 @@ def insert_pump_batch_to_cloud(pump_list, diesel_pump_data=None):
                     print(f"✅ Diesel fuel level {fuel_level}% inserted at {timestamp}")
                 except Exception as diesel_err:
                     print(f"❌ Error inserting diesel fuel level to cloud: {diesel_err}")
-                    connection.rollback()
+                    _safe_rollback(connection)
                     local_insert_diesel_fuel_level(fuel_level)
 
         return overall_success
 
     except Exception as e:
         print(f"❌ Error in cloud batch insert: {e}")
-        if connection:
-            try:
-                connection.rollback()
-            except Exception:
-                pass
+        _safe_rollback(connection)
         return False
     finally:
-        if cursor:
-            try:
-                cursor.close()
-            except Exception:
-                pass
+        _safe_close_cursor(cursor)
 
 
 def insert_pump_batch_to_local(pump_list, diesel_pump_data=None):
     """Insert batch of pump records (and optional diesel fuel) to Bellone local DB."""
+    if not _is_local_db_enabled():
+        return False
     water_pumps, diesel_data = _split_pump_and_diesel(pump_list, diesel_pump_data)
     connection = None
     cursor = None
@@ -334,7 +463,7 @@ def insert_pump_batch_to_local(pump_list, diesel_pump_data=None):
                 "(pump_id, pump_name, run_status, trip_status, dt, DP_status, actual_status) "
                 "VALUES (%s, %s, %s, %s, %s, %s, %s)"
             )
-            pump_values = []
+            pump_values: list[tuple[str, str, bool, bool, str, bool, bool]] = []
             for pump in water_pumps:
                 try:
                     pump_values.append(_extract_pump_row(pump, timestamp))
@@ -362,18 +491,10 @@ def insert_pump_batch_to_local(pump_list, diesel_pump_data=None):
 
     except Exception as e:
         print(f"❌ Error in local batch insert: {e}")
-        if connection:
-            try:
-                connection.rollback()
-            except Exception:
-                pass
+        _safe_rollback(connection)
         return False
     finally:
-        if cursor:
-            try:
-                cursor.close()
-            except Exception:
-                pass
+        _safe_close_cursor(cursor)
 
 
 def insert_record(data):
@@ -417,13 +538,8 @@ def insert_blu_ticket_record(alert_id, blu_ticket_id):
         print(f"❌ Unexpected error inserting Blu ticket record: {e}")
         return False
     finally:
-        if mycursor:
-            try:
-                mycursor.close()
-            except Exception:
-                pass
-        if mydb and mydb.is_connected():
-            mydb.close()
+        _safe_close_cursor(mycursor)
+        _safe_close_connection(mydb)
 
 
 def get_previous_em_records():
@@ -440,49 +556,54 @@ def get_previous_em_records():
             )
             mycursor.execute(sql, (meter,))
             rows = mycursor.fetchall()
-            readings.append(rows[0][0] if rows else 0)
+            readings.append(_extract_first_cell(rows[0]) if rows else 0)
         return readings
     except Exception as e:
         print(f"Error retrieving EM records: {e}")
         return [0, 0, 0]
     finally:
-        if mycursor:
-            try:
-                mycursor.close()
-            except Exception:
-                pass
-        if mydb and mydb.is_connected():
-            mydb.close()
+        _safe_close_cursor(mycursor)
+        _safe_close_connection(mydb)
 
 
 def transfer_and_delete_data(local_params, cloud_params, local_tbl, cloud_tbl):
     """Transfer buffered records from local_bellona_water_pumps to bellona_water_pumps."""
+    if not _is_local_db_enabled(local_params):
+        return
     close_connections()
     local_conn, cloud_conn = None, None
     local_cursor, cloud_cursor = None, None
     try:
         print("Inside data transfer process...")
-        local_conn = mysql.connector.connect(**local_params)
+        local_conn = mysql.connector.connect(**_sanitize_conn_params(local_params))
         local_cursor = local_conn.cursor()
+
+        local_cursor.execute(f"SHOW TABLES LIKE '{local_tbl}'")
+        if not local_cursor.fetchone():
+            print(f"ℹ️ Local table '{local_tbl}' doesn't exist yet")
+            return
+
         local_cursor.execute(f"SELECT COUNT(*) FROM {local_tbl}")
-        record_count = local_cursor.fetchone()[0]
+        record_count = int(_extract_first_cell(local_cursor.fetchone(), 0))
         if record_count == 0:
             print("No data to transfer.")
             return
 
         local_cursor.execute(f"SELECT * FROM {local_tbl}")
         rows = local_cursor.fetchall()
+        description = local_cursor.description
+        if not description:
+            print(f"ℹ️ Local table '{local_tbl}' returned no column metadata.")
+            return
 
-        cloud_conn = connect_with_retry(**cloud_params)
+        cloud_conn = connect_with_retry(**_sanitize_conn_params(cloud_params))
         cloud_cursor = cloud_conn.cursor()
 
-        column_names = [col[0] for col in local_cursor.description if col[0] != "id"]
+        column_names = [col[0] for col in description if col[0] != "id"]
         columns = ", ".join(column_names)
         placeholders = ", ".join(["%s"] * len(column_names))
-        filtered_rows = [
-            tuple(row[i] for i in range(len(row)) if local_cursor.description[i][0] != "id")
-            for row in rows
-        ]
+        keep_indices = [i for i, col in enumerate(description) if col[0] != "id"]
+        filtered_rows = _rows_to_mysql_params(rows, keep_indices)
 
         sql_insert_query = f"INSERT INTO {cloud_tbl} ({columns}) VALUES ({placeholders})"
         cloud_cursor.executemany(sql_insert_query, filtered_rows)
@@ -494,26 +615,12 @@ def transfer_and_delete_data(local_params, cloud_params, local_tbl, cloud_tbl):
         print(f"✅ All records deleted from local table '{local_tbl}'.")
     except Exception as e:
         print(f"❌ Error during transfer: {e}")
-        if cloud_conn:
-            try:
-                cloud_conn.rollback()
-            except Exception:
-                pass
+        _safe_rollback(cloud_conn)
     finally:
-        if local_cursor:
-            try:
-                local_cursor.close()
-            except Exception:
-                pass
-        if local_conn and local_conn.is_connected():
-            local_conn.close()
-        if cloud_cursor:
-            try:
-                cloud_cursor.close()
-            except Exception:
-                pass
-        if cloud_conn and cloud_conn.is_connected():
-            cloud_conn.close()
+        _safe_close_cursor(local_cursor)
+        _safe_close_connection(local_conn)
+        _safe_close_cursor(cloud_cursor)
+        _safe_close_connection(cloud_conn)
 
 
 def insert_pump_trip_alert(msg, level):
@@ -534,13 +641,8 @@ def insert_pump_trip_alert(msg, level):
         print(f"❌ Error inserting pump trip alert: {e}")
         return None
     finally:
-        if mycursor:
-            try:
-                mycursor.close()
-            except Exception:
-                pass
-        if mydb and mydb.is_connected():
-            mydb.close()
+        _safe_close_cursor(mycursor)
+        _safe_close_connection(mydb)
 
 
 def insert_diesel_fuel_level(fuel_level):
@@ -564,17 +666,14 @@ def insert_diesel_fuel_level(fuel_level):
         print(f"❌ Error inserting diesel fuel level: {e}")
         local_insert_diesel_fuel_level(fuel_level)
     finally:
-        if mycursor:
-            try:
-                mycursor.close()
-            except Exception:
-                pass
-        if mydb and mydb.is_connected():
-            mydb.close()
+        _safe_close_cursor(mycursor)
+        _safe_close_connection(mydb)
 
 
 def local_insert_diesel_fuel_level(fuel_level):
     """Store diesel fuel level locally in local_bellona_DieselPump_storage."""
+    if not _is_local_db_enabled():
+        return
     mydb, mycursor = None, None
     try:
         mydb = mysql.connector.connect(**local_conn_params)
@@ -593,17 +692,14 @@ def local_insert_diesel_fuel_level(fuel_level):
     except Exception as e:
         print(f"❌ Error inserting diesel fuel level locally: {e}")
     finally:
-        if mycursor:
-            try:
-                mycursor.close()
-            except Exception:
-                pass
-        if mydb and mydb.is_connected():
-            mydb.close()
+        _safe_close_cursor(mycursor)
+        _safe_close_connection(mydb)
 
 
 def transfer_diesel_data():
     """Transfer buffered diesel fuel records from local_bellona_DieselPump_storage to cloud."""
+    if not _is_local_db_enabled():
+        return
     local_conn, cloud_conn = None, None
     local_cursor, cloud_cursor = None, None
     try:
@@ -616,7 +712,7 @@ def transfer_diesel_data():
             return
 
         local_cursor.execute(f"SELECT COUNT(*) FROM {local_diesel_table}")
-        record_count = local_cursor.fetchone()[0]
+        record_count = int(_extract_first_cell(local_cursor.fetchone(), 0))
         if record_count == 0:
             return
 
@@ -627,7 +723,7 @@ def transfer_diesel_data():
         cloud_cursor = cloud_conn.cursor()
 
         sql_insert = f"INSERT INTO {cloud_diesel_table} (fuelLevel, dt, tm, dttm) VALUES (%s, %s, %s, %s)"
-        cloud_cursor.executemany(sql_insert, rows)
+        cloud_cursor.executemany(sql_insert, _rows_to_mysql_params(rows))
         cloud_conn.commit()
         print(f"✅ {cloud_cursor.rowcount} diesel fuel records transferred to cloud")
 
@@ -635,23 +731,9 @@ def transfer_diesel_data():
         local_conn.commit()
     except Exception as e:
         print(f"❌ Error transferring diesel data: {e}")
-        if cloud_conn:
-            try:
-                cloud_conn.rollback()
-            except Exception:
-                pass
+        _safe_rollback(cloud_conn)
     finally:
-        if local_cursor:
-            try:
-                local_cursor.close()
-            except Exception:
-                pass
-        if local_conn and local_conn.is_connected():
-            local_conn.close()
-        if cloud_cursor:
-            try:
-                cloud_cursor.close()
-            except Exception:
-                pass
-        if cloud_conn and cloud_conn.is_connected():
-            cloud_conn.close()
+        _safe_close_cursor(local_cursor)
+        _safe_close_connection(local_conn)
+        _safe_close_cursor(cloud_cursor)
+        _safe_close_connection(cloud_conn)

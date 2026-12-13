@@ -447,6 +447,114 @@ class TestBelloneUpdated(unittest.TestCase):
             self.assertFalse(conn.read_by_name("GVL.pumpRun", fallback.PLCTYPE_BOOL))
             conn.close()
 
+    def test_cloud_hardening_config_mqtt_db_and_repeater(self):
+        # 1. MQTT host normalization strips URI schemes and paths
+        self.assertEqual(mqtt_service._normalize_broker_host("mqtt://broker.example.com:8883/ws"), "broker.example.com")
+        self.assertEqual(mqtt_service._normalize_broker_host("broker.example.com"), "broker.example.com")
+
+        # 2. Placeholder detection and env var overrides
+        orig_cfg = copy.deepcopy(gvl.config)
+        try:
+            gvl.config["database"]["host"] = "your-rds-host"
+            with self.assertRaises(ValueError):
+                gvl.validate_config()
+
+            with patch.dict(
+                os.environ,
+                {
+                    "BELLONE_DB_HOST": "prod-rds.example.com",
+                    "BELLONE_MQTT_SERVER_URL": "mqtt.example.com",
+                    "BELLONE_DISABLE_LOCAL_DB": "1",
+                },
+            ):
+                overridden = gvl._apply_env_overrides(orig_cfg)
+                self.assertEqual(overridden["database"]["host"], "prod-rds.example.com")
+                self.assertEqual(overridden["mqtt"]["server_url"], "mqtt.example.com")
+                self.assertFalse(db._is_local_db_enabled(overridden["local_database"]))
+        finally:
+            gvl.config = orig_cfg
+
+        # 3. ensure_cloud_tables runs idempotent CREATE TABLE IF NOT EXISTS statements
+        cloud_conn = FakeConn()
+        with patch.object(db, "get_cloud_connection", return_value=cloud_conn):
+            self.assertTrue(db.ensure_cloud_tables())
+        self.assertTrue(cloud_conn.committed)
+        self.assertEqual(len(cloud_conn.cursor_obj.executed), 4)
+        self.assertTrue(all("CREATE TABLE IF NOT EXISTS" in sql for sql, _ in cloud_conn.cursor_obj.executed))
+
+        # 4. Partial cloud pump failure must not duplicate diesel insert locally
+        partial_conn = FakeConn()
+        partial_conn.cursor_obj.executemany = MagicMock(side_effect=Exception("batch fail"))
+
+        def fail_pump_succeed_diesel(sql, params=None):
+            if "bellona_water_pumps" in sql:
+                raise Exception("pump insert fail")
+            partial_conn.cursor_obj.executed.append((sql, params))
+
+        partial_conn.cursor_obj.execute = fail_pump_succeed_diesel
+        with patch.object(db, "get_cloud_connection", return_value=partial_conn), patch.object(
+            db, "insert_pump_batch_to_local"
+        ) as local_batch_mock:
+            pump_items = [
+                {
+                    "item_id": "domesticPump1",
+                    "item_name": "Domestic Pump 1",
+                    "parameters": {"RunStatus": True, "TripStatus": False, "DPStatus": True, "ActualStatus": True},
+                },
+                {
+                    "item_id": "dieselPumpFuel",
+                    "item_name": "Diesel Pump Fuel Level",
+                    "parameters": {"fuelLevel": 60.0},
+                },
+            ]
+            db.insert_pump_records_batch(pump_items)
+        # Only failed water pumps are buffered locally; diesel succeeded on cloud
+        local_batch_mock.assert_called_once()
+        self.assertIsNone(local_batch_mock.call_args[0][1])
+
+        # 5. data_retrieval_repeater survives transient exceptions in _process_one_cycle
+        calls = {"n": 0}
+
+        def flaky_cycle():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError("transient error")
+            raise KeyboardInterrupt()
+
+        with patch.object(main, "_process_one_cycle", side_effect=flaky_cycle), patch("time.sleep"):
+            with self.assertRaises(KeyboardInterrupt):
+                main.data_retrieval_repeater()
+        self.assertEqual(calls["n"], 2)
+
+        # 6. Startup PLC gate can be bypassed with BELLONE_SKIP_STARTUP_PLC_CHECK=1
+        with patch.dict(os.environ, {"BELLONE_SKIP_STARTUP_PLC_CHECK": "1"}):
+            plc.check_controller_availability()
+
+        # 7. Graceful shutdown closes DB without network ping and stops MQTT loop cleanly
+        cached_cloud = FakeConn()
+        cached_cloud.is_connected = MagicMock(side_effect=AssertionError("should not ping on close"))
+        cached_local = FakeConn()
+        cached_local.is_connected = MagicMock(side_effect=AssertionError("should not ping on close"))
+        db._cloud_connection = cached_cloud
+        db._local_connection = cached_local
+        db.close_connections()
+        self.assertTrue(cached_cloud.closed)
+        self.assertTrue(cached_local.closed)
+        self.assertIsNone(db._cloud_connection)
+        self.assertIsNone(db._local_connection)
+
+        old_loop = mqtt_service._loop_started
+        try:
+            mqtt_service._loop_started = True
+            mock_mqtt = MagicMock()
+            with patch.object(mqtt_service, "mqttc", mock_mqtt):
+                mqtt_service.disconnect()
+            mock_mqtt.loop_stop.assert_called_once()
+            mock_mqtt.disconnect.assert_called_once()
+            self.assertFalse(mqtt_service._loop_started)
+        finally:
+            mqtt_service._loop_started = old_loop
+
 
 def tearDownModule():
     try:

@@ -58,11 +58,14 @@ class _FallbackPyADS:
         return _UnavailableADSConnection
 
 
-try:
-    import pyads as _real_pyads
+if os.environ.get("BELLONE_MOCK_PLC") == "1":
+    pyads: Any = _FallbackPyADS()
+else:
+    try:
+        import pyads as _real_pyads
 
-    pyads: Any = _real_pyads
-    PYADS_AVAILABLE = True
-except (ImportError, OSError) as exc:
-    PYADS_IMPORT_ERROR = exc
-    pyads = _FallbackPyADS()
+        pyads = _real_pyads
+        PYADS_AVAILABLE = True
+    except (ImportError, OSError) as exc:
+        PYADS_IMPORT_ERROR = exc
+        pyads = _FallbackPyADS()

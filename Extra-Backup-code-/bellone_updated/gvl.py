@@ -1,6 +1,6 @@
 import json
 import os
-from typing import Any, TypedDict
+from typing import Any, Optional, TypedDict
 from plc_ads import pyads
 
 client_id = 15
@@ -20,29 +20,141 @@ PARENT_DIR = os.path.dirname(PROJECT_DIR)
 
 
 def _resolve_config_path():
-    """Resolve config.json path: env override -> parent dir -> project dir."""
+    """Resolve config.json path: env override -> parent dir -> project dir -> cwd."""
     env_path = os.environ.get("BELLONE_CONFIG_PATH")
-    if env_path and os.path.isfile(env_path):
-        return env_path
+    if env_path:
+        if os.path.isfile(env_path):
+            return env_path
+        raise FileNotFoundError(
+            f"BELLONE_CONFIG_PATH points to a missing file: '{env_path}'."
+        )
 
-    parent_cfg = os.path.join(PARENT_DIR, "config.json")
-    if os.path.isfile(parent_cfg):
-        return parent_cfg
+    candidates = [
+        os.path.join(PARENT_DIR, "config.json"),
+        os.path.join(PROJECT_DIR, "config.json"),
+        os.path.join(os.getcwd(), "config.json"),
+    ]
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return candidate
 
-    local_cfg = os.path.join(PROJECT_DIR, "config.json")
-    if os.path.isfile(local_cfg):
-        return local_cfg
-
-    raise FileNotFoundError(
-        f"config.json not found. Checked '{parent_cfg}' and '{local_cfg}'. "
-        "Copy config.example.json to config.json (or set BELLONE_CONFIG_PATH)."
-    )
+    return None
 
 
-CONFIG_JSON_PATH = _resolve_config_path()
+def _parse_bool_env(name: str, default: bool) -> bool:
+    val = os.environ.get(name)
+    if val is None:
+        return default
+    return val.strip().lower() in {"1", "true", "yes", "on"}
 
-with open(CONFIG_JSON_PATH, "r", encoding="utf-8") as file:
-    config = json.load(file)
+
+def _apply_env_overrides(cfg: dict[str, Any]) -> dict[str, Any]:
+    """Allow standard cloud environment variables to override config.json settings."""
+    mqtt_cfg = dict(cfg.get("mqtt") or {})
+    db_cfg = dict(cfg.get("database") or {})
+    local_cfg = dict(cfg.get("local_database") or {})
+
+    env_mqtt = {
+        "server_url": os.environ.get("BELLONE_MQTT_SERVER_URL") or os.environ.get("MQTT_SERVER_URL"),
+        "user": os.environ.get("BELLONE_MQTT_USER") or os.environ.get("MQTT_USER"),
+        "pass": os.environ.get("BELLONE_MQTT_PASS") or os.environ.get("MQTT_PASS"),
+    }
+    for k, v in env_mqtt.items():
+        if v is not None:
+            mqtt_cfg[k] = v
+
+    mqtt_port = os.environ.get("BELLONE_MQTT_PORT") or os.environ.get("MQTT_PORT")
+    if mqtt_port is not None:
+        mqtt_cfg["port"] = int(mqtt_port)
+    if "BELLONE_MQTT_USE_TLS" in os.environ:
+        mqtt_cfg["use_tls"] = _parse_bool_env("BELLONE_MQTT_USE_TLS", True)
+
+    env_db = {
+        "host": os.environ.get("BELLONE_DB_HOST") or os.environ.get("DB_HOST"),
+        "user": os.environ.get("BELLONE_DB_USER") or os.environ.get("DB_USER"),
+        "password": os.environ.get("BELLONE_DB_PASSWORD") or os.environ.get("DB_PASSWORD"),
+        "database": os.environ.get("BELLONE_DB_NAME") or os.environ.get("DB_NAME"),
+    }
+    for k, v in env_db.items():
+        if v is not None:
+            db_cfg[k] = v
+    db_port = os.environ.get("BELLONE_DB_PORT") or os.environ.get("DB_PORT")
+    if db_port is not None:
+        db_cfg["port"] = int(db_port)
+
+    env_local_db = {
+        "host": os.environ.get("BELLONE_LOCAL_DB_HOST"),
+        "user": os.environ.get("BELLONE_LOCAL_DB_USER"),
+        "password": os.environ.get("BELLONE_LOCAL_DB_PASSWORD"),
+        "database": os.environ.get("BELLONE_LOCAL_DB_NAME"),
+    }
+    for k, v in env_local_db.items():
+        if v is not None:
+            local_cfg[k] = v
+    local_port = os.environ.get("BELLONE_LOCAL_DB_PORT")
+    if local_port is not None:
+        local_cfg["port"] = int(local_port)
+    if os.environ.get("BELLONE_DISABLE_LOCAL_DB") == "1":
+        local_cfg["enabled"] = False
+
+    merged = dict(cfg)
+    if mqtt_cfg:
+        merged["mqtt"] = mqtt_cfg
+    if db_cfg:
+        merged["database"] = db_cfg
+    if local_cfg:
+        merged["local_database"] = local_cfg
+    return merged
+
+
+def _load_config() -> tuple[Optional[str], dict[str, Any]]:
+    cfg_path = _resolve_config_path()
+    raw_cfg: dict[str, Any] = {}
+    if cfg_path is not None:
+        with open(cfg_path, "r", encoding="utf-8") as file:
+            raw_cfg = json.load(file)
+
+    merged = _apply_env_overrides(raw_cfg)
+    if cfg_path is None and not (merged.get("mqtt") and merged.get("database")):
+        parent_cfg = os.path.join(PARENT_DIR, "config.json")
+        local_cfg = os.path.join(PROJECT_DIR, "config.json")
+        raise FileNotFoundError(
+            f"config.json not found. Checked '{parent_cfg}' and '{local_cfg}'. "
+            "Copy config.example.json to config.json, set BELLONE_CONFIG_PATH, "
+            "or provide BELLONE_DB_* and BELLONE_MQTT_* environment variables."
+        )
+
+    for section in ("mqtt", "database"):
+        if section not in merged or not isinstance(merged[section], dict):
+            raise ValueError(f"Missing required '{section}' section in configuration.")
+
+    return cfg_path, merged
+
+
+def validate_config() -> None:
+    """Fail fast on startup if config still contains template placeholder values."""
+    placeholders = {
+        "your-mqtt-broker-host",
+        "your-mqtt-username",
+        "your-mqtt-password",
+        "your-rds-host",
+        "your-db-user",
+        "your-db-password",
+    }
+    bad_fields = []
+    for section in ("mqtt", "database"):
+        for key, value in (config.get(section) or {}).items():
+            if isinstance(value, str) and value.strip() in placeholders:
+                bad_fields.append(f"{section}.{key}")
+    if bad_fields:
+        raise ValueError(
+            "config.json still contains template placeholder values for: "
+            + ", ".join(bad_fields)
+            + ". Replace them with real deployment credentials before starting."
+        )
+
+
+CONFIG_JSON_PATH, config = _load_config()
 
 # ============================================================
 # MQTT CONFIGURATION

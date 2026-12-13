@@ -93,7 +93,10 @@ def sendBluAlertforFlushing(description):
 def send_param_data(param_id, param_value):
     print(f'sending data to aws...({param_id},{param_value})')
     data_json = {"param_id": param_id, "param_value": param_value}
-    requests.post(url=PARAM_DATA_SEND_URL, json=data_json, headers={'Connection': 'close'}, timeout=10)
+    try:
+        requests.post(url=PARAM_DATA_SEND_URL, json=data_json, headers={'Connection': 'close'}, timeout=10)
+    except Exception as e:
+        print(f"Error sending param data to AWS: {e}")
 
 
 def send_device_type_data(data_json):
@@ -115,6 +118,6 @@ def sendMail(subject, body, recipients):
         response.raise_for_status()
         print("Email sent successfully.")
         return True
-    except requests.RequestException as e:
+    except Exception as e:
         print(f"Error while sending email: {e}")
         return False

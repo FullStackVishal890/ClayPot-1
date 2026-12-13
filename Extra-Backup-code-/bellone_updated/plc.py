@@ -12,11 +12,15 @@ def check_controller_availability():
     """Verify all configured Bellone PLC controllers are reachable and available."""
     global plc_in, plc_out
 
+    if os.environ.get("BELLONE_SKIP_STARTUP_PLC_CHECK") == "1":
+        print("⚠️ BELLONE_SKIP_STARTUP_PLC_CHECK=1 set; skipping startup PLC availability gate.")
+        return
+
     if not PYADS_AVAILABLE and os.environ.get("BELLONE_MOCK_PLC") != "1":
         raise RuntimeError(
-            "Beckhoff TwinCAT ADS ('TcAdsDll.dll') is not installed on this machine "
+            "Beckhoff TwinCAT ADS ('TcAdsDll.dll' / 'adslib') is not available on this machine "
             f"(original error: {PYADS_IMPORT_ERROR}). Install TwinCAT ADS for live PLC access, "
-            "or set BELLONE_MOCK_PLC=1 to simulate PLC reads locally on your laptop."
+            "or set BELLONE_MOCK_PLC=1 to simulate PLC reads."
         )
 
     is_controller_available = False

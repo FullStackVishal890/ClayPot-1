@@ -1,16 +1,16 @@
 {
   "mqtt": {
-    "server_url": "your-mqtt-broker-host",
-    "user": "your-mqtt-username",
-    "pass": "your-mqtt-password",
+    "server_url": "k0779d26.ala.asia-southeast1.emqxsl.com",
+    "user": "centaurus_octopus",
+    "pass": "#cent@uru$_0ct0pus#",
     "port": 8883,
     "ssl_port": 8883,
     "websockets_port": 8084
   },
   "database": {
-    "host": "your-rds-host",
-    "user": "your-db-user",
-    "password": "your-db-password",
+    "host": "claypot-db-instance.ci3ywfy1btrn.ap-south-1.rds.amazonaws.com",
+    "user": "claypot_db_user",
+    "password": "Claypot#2202$",
     "database": "bellona_db"
   },
   "local_database": {
